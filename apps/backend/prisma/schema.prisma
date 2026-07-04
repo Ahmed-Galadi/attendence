@@ -1,0 +1,246 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────
+
+enum Role {
+  TIER1_GLOBAL_ADMIN
+  TIER2_BRAND_MANAGER
+  TIER3_EMPLOYEE
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum LeaveType {
+  VACATION
+  SICK
+  PERSONAL
+  UNPAID
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  ABSENT
+}
+
+enum ChatRoomType {
+  ANNOUNCEMENT
+  GENERAL
+  DIRECT
+}
+
+enum MessageStatus {
+  SENT
+  DELIVERED
+  READ
+}
+
+// ─── Brand ────────────────────────────────────────────────────
+
+model Brand {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  logoUrl     String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users         User[]
+  chatRooms     ChatRoom[]
+  leaveRequests LeaveRequest[]
+  departments   Department[]
+  workPolicy    WorkPolicy?
+}
+
+// ─── Department ───────────────────────────────────────────────
+
+model Department {
+  id        String   @id @default(cuid())
+  name      String
+  brandId   String
+  brand     Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users User[]
+
+  @@unique([brandId, name])
+  @@index([brandId])
+}
+
+// ─── Work Policy ──────────────────────────────────────────────
+// Configurable per brand (brandId set) or a single global default (brandId null).
+// Times are stored as "minutes since midnight" so hour math stays simple.
+
+model WorkPolicy {
+  id              String   @id @default(cuid())
+  brandId         String?  @unique
+  brand           Brand?   @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  workdayStartMin Int      @default(540)  // 09:00
+  lateAfterMin    Int      @default(570)  // 09:30 grace period
+  workdayEndMin   Int      @default(1020) // 17:00
+  standardMinutes Int      @default(480)  // expected 8h worked per day
+  workdays        Int[]    @default([1, 2, 3, 4, 5]) // 0=Sun … 6=Sat
+  annualLeaveDays Int      @default(22)
+  sickDays        Int      @default(10)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ─── User ─────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  firstName    String
+  lastName     String
+  role         Role     @default(TIER3_EMPLOYEE)
+  jobTitle     String?
+  avatarUrl    String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  brandId String?
+  brand   Brand?  @relation(fields: [brandId], references: [id])
+
+  departmentId String?
+  department   Department? @relation(fields: [departmentId], references: [id])
+
+  // Self-relation: an employee reports to one manager; a manager has many reports.
+  managerId String?
+  manager   User?   @relation("ManagerReports", fields: [managerId], references: [id])
+  reports   User[]  @relation("ManagerReports")
+
+  refreshTokens   RefreshToken[]
+  attendance      AttendanceRecord[]
+  leaveRequests   LeaveRequest[]    @relation("EmployeeLeaveRequests")
+  reviewedLeaves  LeaveRequest[]    @relation("ReviewerLeaveRequests")
+  sentMessages    Message[]
+  chatRoomMembers ChatRoomMember[]
+
+  @@index([departmentId])
+  @@index([managerId])
+  @@index([brandId])
+}
+
+// ─── Refresh Tokens ──────────────────────────────────────────
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  revokedAt DateTime?
+
+  @@index([userId])
+}
+
+// ─── Attendance ──────────────────────────────────────────────
+
+model AttendanceRecord {
+  id        String           @id @default(cuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id])
+  date      DateTime         @db.Date
+  checkIn   DateTime?
+  checkOut  DateTime?
+  status    AttendanceStatus @default(PRESENT)
+  // Minutes actually worked (checkOut - checkIn), set on check-out.
+  workedMinutes Int?
+  // True when the employee left before the policy's workday end.
+  earlyDeparture Boolean @default(false)
+  note      String?
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  @@unique([userId, date])
+  @@index([userId])
+  @@index([date])
+}
+
+// ─── Leave Requests ──────────────────────────────────────────
+
+model LeaveRequest {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation("EmployeeLeaveRequests", fields: [userId], references: [id])
+  brandId     String
+  brand       Brand       @relation(fields: [brandId], references: [id])
+  type        LeaveType
+  status      LeaveStatus @default(PENDING)
+  startDate   DateTime    @db.Date
+  endDate     DateTime    @db.Date
+  reason      String
+  reviewNote  String?
+  reviewedBy  String?
+  reviewer    User?       @relation("ReviewerLeaveRequests", fields: [reviewedBy], references: [id])
+  reviewedAt  DateTime?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  @@index([userId])
+  @@index([brandId])
+  @@index([status])
+}
+
+// ─── Chat ────────────────────────────────────────────────────
+
+model ChatRoom {
+  id        String       @id @default(cuid())
+  name      String
+  type      ChatRoomType
+  isDefault Boolean      @default(false)
+  brandId   String?
+  brand     Brand?       @relation(fields: [brandId], references: [id])
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  messages Message[]
+  members  ChatRoomMember[]
+
+  @@index([brandId])
+}
+
+model ChatRoomMember {
+  id         String    @id @default(cuid())
+  chatRoomId String
+  chatRoom   ChatRoom  @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  joinedAt   DateTime  @default(now())
+  lastReadAt DateTime?
+
+  @@unique([chatRoomId, userId])
+}
+
+model Message {
+  id         String        @id @default(cuid())
+  content    String
+  chatRoomId String
+  chatRoom   ChatRoom      @relation(fields: [chatRoomId], references: [id])
+  senderId   String
+  sender     User          @relation(fields: [senderId], references: [id])
+  status     MessageStatus @default(SENT)
+  editedAt   DateTime?
+  deletedAt  DateTime?
+  createdAt  DateTime      @default(now())
+
+  @@index([chatRoomId])
+  @@index([senderId])
+}
